@@ -5,15 +5,29 @@ import logging
 from google.cloud import bigquery, storage
 from google.api_core.exceptions import NotFound
 from bai_lib.bai2 import parse_from_file
-from encrypt import encrypt_row
+from encrypt import encrypt_row, decrypt_value_deterministic_tink, TINK_ENCRYPTED_KEYSET_PATH, TINK_KMS_KEY_URI # Import new Tink functions and constants
+
+# Ensure Tink is initialized at the application start
+import tink
+from tink import daead
+from tink.integration import gcpkms
+
+# Register DAEAD primitives for Tink
+daead.register()
+# Get the KMS client for Tink. This will be used to decrypt the Tink keyset.
+tink_gcp_client = gcpkms.GcpKmsClient()
+tink_kms_aead = tink_gcp_client.get_aead(TINK_KMS_KEY_URI)
 
 
 PROJECT_ID = "developmentenv-464809"
 DATASET_ID = "Transactions"
-INPUT_BAI_FILE = "CITI_hemanthkiran.bai" #bucket_name
+INPUT_BAI_FILE = "bucket_name/CITI_hemanthkiran.bai" # Corrected GCS path example
 MAPPING_CONFIG_FILE = "bq_mapping.json"
 LOCATION = "global"
-KEY_RING = "anz_encrypt"
+KEY_RING = "anz_encrypt" # This key ring is used for *KMS-specific* keys, not directly for Tink DEKs.
+
+# If you were to store the keyset in GCS, you'd change TINK_ENCRYPTED_KEYSET_PATH to:
+# TINK_ENCRYPTED_KEYSET_PATH = "gs://your-tink-keysets-bucket/encrypted_tink_daead_keyset.json"
 
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
@@ -21,13 +35,26 @@ logger = logging.getLogger(__name__)
 
 
 def get_bank_and_customer_from_filename(filename: str):
-    base = os.path.basename(filename).split(".")[0]
-    parts = base.split("_")
+    # If INPUT_BAI_FILE is a GCS path like "bucket_name/path/to/file.bai",
+    # we need to extract just the filename from the path.
+    base_filename = os.path.basename(filename)
+    parts = base_filename.split(".")[0].split("_")
+    if len(parts) < 2:
+        raise ValueError(f"Filename '{base_filename}' does not contain bank_id and customer_id.")
     return parts[0], parts[1]
 
 def load_config(config_file: str):
-    with open(config_file, "r") as f:
-        return json.load(f)
+    # If config_file is in GCS, you'd need to read it from GCS too.
+    # For now, assuming local file.
+    if config_file.startswith("gs://"):
+        bucket_name, blob_name = config_file[len("gs://"):].split("/", 1)
+        storage_client = storage.Client(project=PROJECT_ID)
+        bucket = storage_client.bucket(bucket_name)
+        blob = bucket.blob(blob_name)
+        return json.loads(blob.download_as_text())
+    else:
+        with open(config_file, "r") as f:
+            return json.load(f)
 
 
 def apply_default_values(row, default_values):
@@ -41,15 +68,21 @@ def get_sensitive_fields(config):
 
 def read_file_from_gcs(gcs_path: str) -> str:
     """Read file contents directly from GCS bucket."""
-    if "/" not in gcs_path:
-        raise ValueError("INPUT_BAI_FILE must be in format 'bucket_name/path/to/file'")
-    bucket_name, blob_name = gcs_path.split("/", 1)
-
+    if not gcs_path.startswith("gs://"):
+        raise ValueError("GCS path must start with 'gs://'")
+    
+    parts = gcs_path[len("gs://"):].split("/", 1)
+    if len(parts) < 2:
+        raise ValueError("INPUT_BAI_FILE must be in format 'gs://bucket_name/path/to/file'")
+    
+    bucket_name, blob_name = parts
+    
     storage_client = storage.Client(project=PROJECT_ID)
     bucket = storage_client.bucket(bucket_name)
     blob = bucket.blob(blob_name)
 
     return blob.download_as_text()
+
 def run_parser(input_file: str, config_file: str):
     bank_id, customer_id = get_bank_and_customer_from_filename(input_file)
     logger.info(f"Bank ID: {bank_id}")
@@ -65,7 +98,14 @@ def run_parser(input_file: str, config_file: str):
     code_map = {m["bai_code"]: m for m in mappings}
     default_values = config.get("default_values", {})
 
-    bai_text = read_file_from_gcs(input_file)
+    # Read from GCS if input_file is a GCS path, otherwise assume local (though your helper expects GCS)
+    if input_file.startswith("gs://"):
+        bai_text = read_file_from_gcs(input_file)
+    else:
+        # Fallback for local testing if needed, though `read_file_from_gcs` would error
+        with open(input_file, "r") as f:
+            bai_text = f.read()
+
     bai_file = parse_from_file(io.StringIO(bai_text), check_integrity=True)
 
     rows = []
@@ -80,32 +120,36 @@ def run_parser(input_file: str, config_file: str):
                 "account_number": account_header.customer_account_number,
                 "currency_code": account_header.currency or group.header.currency,
                 "balance_date": group_date.isoformat(),
-                "customer_id": customer_id,
+                "customer_id": customer_id, # Keep customer_id for associated_data in Tink
             }
             apply_default_values(base_row, default_values)
 
+            # Process summary items
             if account_header.summary_items:
                 for summary in account_header.summary_items:
                     code = summary.type_code.code if summary.type_code else None
                     if code and code in code_map:
                         rule = code_map[code]
                         value = getattr(summary, rule["bai_field"], None)
-                        row = base_row.copy()
-                        row[rule["bq_column"]] = value
-                        row["_target_table"] = rule["table"]
-                        rows.append(row)
-
-            
-            if account.children:
-                for tx in account.children:
-                    for code, rule in code_map.items():
-                        value = getattr(tx, rule["bai_field"], None)
                         if value is not None:
                             row = base_row.copy()
                             row[rule["bq_column"]] = value
                             row["_target_table"] = rule["table"]
                             rows.append(row)
 
+            # Process transaction details
+            if account.children:
+                for tx in account.children:
+                    # Iterate through all mappings for this transaction, not just the first match
+                    for code, rule in code_map.items():
+                        # Only apply if the transaction's type_code matches a mapping code
+                        if tx.type_code and tx.type_code.code == code:
+                            value = getattr(tx, rule["bai_field"], None)
+                            if value is not None:
+                                row = base_row.copy()
+                                row[rule["bq_column"]] = value
+                                row["_target_table"] = rule["table"]
+                                rows.append(row)
     logger.info(f"Prepared {len(rows)} rows for BQ insert")
     return rows
 
@@ -122,10 +166,14 @@ def validate_rows(rows, config):
     return True
 
 
-def load_rows_to_bq(client, dataset_ref, rows):
+def load_rows_to_bq(client, dataset_ref, rows, config):
     if not rows:
         logger.warning("No rows to load.")
         return
+
+    # Create a mapping of BQ column name to its type to handle type conversion before insert
+    bq_schema_map = {field['name']: field['type'] for field in config.get("bq_schema", [])}
+
     tables = {}
     for row in rows:
         table_name = row.pop("_target_table", "org")
@@ -138,12 +186,30 @@ def load_rows_to_bq(client, dataset_ref, rows):
         except NotFound:
             raise RuntimeError(f"Table {table_name} not found in dataset {dataset_ref.dataset_id}")
 
-        logger.info(f"Loading {len(table_rows)} rows into {table_name}")
-        errors = client.insert_rows_json(table_ref, table_rows)
+        # Convert data types to match BQ schema expectations
+        processed_rows = []
+        for row in table_rows:
+            processed_row = {}
+            for k, v in row.items():
+                bq_type = bq_schema_map.get(k)
+                if bq_type == "INTEGER" and v is not None and not isinstance(v, (int, type(None))):
+                    try:
+                        processed_row[k] = int(v)
+                    except (ValueError, TypeError):
+                        logger.warning(f"Could not convert value '{v}' for column '{k}' to INTEGER. Setting to None.")
+                        processed_row[k] = None
+                else:
+                    processed_row[k] = v
+            processed_rows.append(processed_row)
+
+        logger.info(f"Loading {len(processed_rows)} rows into {table_name}")
+        errors = client.insert_rows_json(table_ref, processed_rows)
         if errors:
             for err in errors:
                 logger.error(f"Row insert error: {err}")
             raise RuntimeError("BigQuery load failed.")
+        else:
+            logger.info(f"Successfully loaded {len(processed_rows)} rows into {table_name}.")
 
 
 def main():
@@ -151,6 +217,8 @@ def main():
     config = load_config(MAPPING_CONFIG_FILE)
     validate_rows(rows, config)
     sensitive_fields = get_sensitive_fields(config)
+
+    # Use the `encrypt_row` from the `encrypt` module, which now uses Tink DAEAD
     encrypted_rows = [
         encrypt_row(PROJECT_ID, LOCATION, KEY_RING, row, sensitive_fields)
         for row in rows
@@ -158,10 +226,9 @@ def main():
 
     bq_client = bigquery.Client(project=PROJECT_ID)
     dataset_ref = bq_client.dataset(DATASET_ID)
-    load_rows_to_bq(bq_client, dataset_ref, encrypted_rows)
+    load_rows_to_bq(bq_client, dataset_ref, encrypted_rows, config)
     logger.info("BAI2 processing completed.")
 
 
 if __name__ == "__main__":
     main()
-
