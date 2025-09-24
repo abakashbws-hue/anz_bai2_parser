@@ -14,23 +14,23 @@ def setup_tink_keyset():
     Generates a new Tink DAEAD keyset, encrypts it with a GCP KMS master key,
     and saves the encrypted keyset to a file.
     """
-    # 1. Register DAEAD primitives
+    # Register DAEAD primitives
     daead.register()
 
-    # 2. Get the GCP KMS client.
+    # Get the GCP KMS client.
     # The default credentials will be used (e.g., from `gcloud auth application-default login`)
     gcp_client = gcpkms.GcpKmsClient()
 
-    # 3. Get the KmsAead object that uses the specified KMS master key.
+    # Get the KmsAead object that uses the specified KMS master key.
     # This KMS Aead will be used to encrypt the Tink keyset.
     kms_aead = gcp_client.get_aead(KMS_KEY_URI)
 
-    # 4. Generate a new DAEAD key and a new keyset around it.
+    # Generate a new DAEAD key and a new keyset around it.
     keyset_handle = tink.keyset_handle.KeysetHandle.generate_new(
         daead.DAEAD_AES_SIV_KEY_TEMPLATE
     )
 
-    # 5. Encrypt the keyset with the KMS AEAD.
+    # Encrypt the keyset with the KMS AEAD.
     encrypted_keyset = tink.keyset_handle.KeysetHandle.write_with_master_key(
         keyset_handle,
         tink.json_keyset_writer.JsonKeysetWriter(open(ENCRYPTED_KEYSET_PATH, 'wb')),

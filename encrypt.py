@@ -3,11 +3,11 @@ from google.cloud import kms
 import tink
 from tink import daead
 from tink.integration import gcpkms
-import os # Added for GCS integration
+import os
 
 kms_client = kms.KeyManagementServiceClient()
 
-# --- Tink-specific setup ---
+# Tink-specific setup
 TINK_ENCRYPTED_KEYSET_PATH = "encrypted_tink_daead_keyset.json"
 # The URI of the KMS key that encrypted the Tink keyset
 TINK_KMS_KEY_URI = "gcp-kms://projects/developmentenv-464809/locations/global/keyRings/anz_encrypt/cryptoKeys/tink-daead-master-key"

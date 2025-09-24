@@ -21,7 +21,7 @@ tink_kms_aead = tink_gcp_client.get_aead(TINK_KMS_KEY_URI)
 
 PROJECT_ID = "developmentenv-464809"
 DATASET_ID = "Transactions"
-INPUT_BAI_FILE = "bucket_name/CITI_hemanthkiran.bai" # Corrected GCS path example
+INPUT_BAI_FILE = "bucket_name/CITI_hemanthkiran.bai"
 MAPPING_CONFIG_FILE = "bq_mapping.json"
 LOCATION = "global"
 KEY_RING = "anz_encrypt" # This key ring is used for *KMS-specific* keys, not directly for Tink DEKs.
